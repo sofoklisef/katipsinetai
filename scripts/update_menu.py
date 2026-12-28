@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
@@ -64,7 +65,7 @@ SCHEMA = {
         "isMenu": {"type": "boolean"}, "weekStart": _STR, "weekEnd": _STR,
         "days": {"type": "array", "items": {
             "type": "object",
-            "properties": {"day": _STR, "closed": {"type": "boolean"},
+            "properties": {"day": {"type": "string", "enum": DAYS}, "closed": {"type": "boolean"},
                            "lunch": _MEAL, "dinner": _MEAL},
             "required": ["day", "closed", "lunch", "dinner"],
         }},
@@ -77,12 +78,12 @@ class MenuError(Exception):
     """Το αποτέλεσμα δεν είναι αξιόπιστο και δεν πρέπει να δημοσιευτεί."""
 
 
-def http(url, data=None, headers=None, tries=3):
+def http(url, data=None, headers=None, tries=3, timeout=60):
     headers = {"User-Agent": "katipsinetai-menu-bot", **(headers or {})}
     for attempt in range(tries):
         try:
             req = urllib.request.Request(url, data=data, headers=headers)
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as err:
             if err.code not in (429, 500, 502, 503, 504) or attempt == tries - 1:
@@ -110,9 +111,11 @@ def google_error(err, api_key):
 def read_image(image, mime, api_key):
     as_text = PROMPT + "\n\nΑπάντησε μόνο με JSON αυτού του σχήματος:\n" + json.dumps(SCHEMA)
     # Αν το API απορρίψει την πρώτη μορφή, δοκιμάζονται οι επόμενες
+    # Η αντιγραφή πίνακα δεν θέλει πολλή «σκέψη», που κάνει την απάντηση να αργεί
+    fast = {"thinkingConfig": {"thinkingLevel": "low"}}
     attempts = [
-        (PROMPT, {"responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": SCHEMA}}}),
-        (PROMPT, {"responseMimeType": "application/json", "responseJsonSchema": SCHEMA}),
+        (PROMPT, {"responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": SCHEMA}}, **fast}),
+        (PROMPT, {"responseMimeType": "application/json", "responseJsonSchema": SCHEMA, **fast}),
         (as_text, {"responseMimeType": "application/json"}),
     ]
     url = f"{API_BASE}/models/{MODEL}:generateContent"
@@ -127,7 +130,7 @@ def read_image(image, mime, api_key):
             "generationConfig": config,
         }).encode()
         try:
-            raw = http(url, body, headers)
+            raw = http(url, body, headers, tries=2, timeout=180)
             break
         except urllib.error.HTTPError as err:
             reason = google_error(err, api_key)
@@ -163,6 +166,12 @@ def clean_meal(meal, where):
     return result
 
 
+def short_day(name):
+    """«Τρίτη», «ΤΡΙ» και «Τρί» γίνονται όλα «Τρι»."""
+    plain = unicodedata.normalize("NFD", clean(name))
+    return "".join(c for c in plain if not unicodedata.combining(c))[:3].capitalize()
+
+
 def fmt(day):
     return day.strftime("%d/%m/%Y")
 
@@ -179,8 +188,9 @@ def build_week(data, today):
             raise MenuError(f"λάθος εβδομάδα: {fmt(start)} - {fmt(end)}")
         if not -60 <= (start - today).days <= 90:
             raise MenuError(f"η ημερομηνία {fmt(start)} απέχει πολύ από σήμερα")
-        if [d["day"] for d in data["days"]] != DAYS:
-            raise MenuError("δεν βρέθηκαν και οι 7 ημέρες με τη σωστή σειρά")
+        found = [d["day"] for d in data["days"]]
+        if [short_day(name) for name in found] != DAYS:
+            raise MenuError(f"δεν βρέθηκαν οι 7 ημέρες με τη σωστή σειρά, αλλά: {found}")
         days = {}
         for i, info in enumerate(data["days"]):
             if info["closed"]:

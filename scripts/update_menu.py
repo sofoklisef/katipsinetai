@@ -98,27 +98,44 @@ def find_image_urls(html):
     return list(dict.fromkeys(urljoin(PAGE_URL, src) for src in found))
 
 
+def google_error(err, api_key):
+    """Ο λόγος που έδωσε η Google, χωρίς το κλειδί (τα logs είναι δημόσια)."""
+    try:
+        text = json.loads(err.read())["error"]["message"]
+    except (KeyError, TypeError, ValueError, OSError):
+        text = err.reason
+    return re.sub(r"\s+", " ", str(text)).replace(api_key, "***")[:300]
+
+
 def read_image(image, mime, api_key):
-    def body(config):
-        return json.dumps({
+    as_text = PROMPT + "\n\nΑπάντησε μόνο με JSON αυτού του σχήματος:\n" + json.dumps(SCHEMA)
+    # Αν το API απορρίψει την πρώτη μορφή, δοκιμάζονται οι επόμενες
+    attempts = [
+        (PROMPT, {"responseFormat": {"text": {"mimeType": "APPLICATION_JSON", "schema": SCHEMA}}}),
+        (PROMPT, {"responseMimeType": "application/json", "responseJsonSchema": SCHEMA}),
+        (as_text, {"responseMimeType": "application/json"}),
+    ]
+    url = f"{API_BASE}/models/{MODEL}:generateContent"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    raw = None
+    for prompt, config in attempts:
+        body = json.dumps({
             "contents": [{"parts": [
-                {"inline_data": {"mime_type": mime, "data": base64.b64encode(image).decode()}},
-                {"text": PROMPT},
+                {"inlineData": {"mimeType": mime, "data": base64.b64encode(image).decode()}},
+                {"text": prompt},
             ]}],
             "generationConfig": config,
         }).encode()
-
-    url = f"{API_BASE}/models/{MODEL}:generateContent"
-    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
-    try:
-        raw = http(url, body({"responseFormat": {"text": {
-            "mimeType": "application/json", "schema": SCHEMA}}}), headers)
-    except urllib.error.HTTPError as err:
-        if err.code != 400:
-            raise
-        # Παλιότερη ονομασία των ίδιων ρυθμίσεων
-        raw = http(url, body({"responseMimeType": "application/json",
-                              "responseJsonSchema": SCHEMA}), headers)
+        try:
+            raw = http(url, body, headers)
+            break
+        except urllib.error.HTTPError as err:
+            reason = google_error(err, api_key)
+            print(f"  Gemini {err.code}: {reason}")
+            if err.code != 400 or "api key" in reason.lower():
+                raise MenuError(f"Gemini {err.code}: {reason}")
+    if raw is None:
+        raise MenuError(f"Gemini 400: {reason}")
     try:
         parts = json.loads(raw)["candidates"][0]["content"]["parts"]
         return json.loads("".join(p.get("text", "") for p in parts if not p.get("thought")))

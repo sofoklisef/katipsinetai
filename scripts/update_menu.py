@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Διαβάζει τις εικόνες του μενού του ΔΠΘ και ενημερώνει το menu.json.
+
+Πηγές: η σελίδα του αναδόχου και όσες εικόνες βάλεις στον φάκελο manual_menu/.
+Χρειάζεται μόνο Python 3.10+ και τη μεταβλητή περιβάλλοντος GEMINI_API_KEY.
+"""
+import base64
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from urllib.parse import urljoin
+
+ROOT = Path(__file__).resolve().parent.parent
+MENU_FILE = ROOT / "app/src/main/assets/menu.json"
+STATE_FILE = ROOT / "scripts/processed_images.json"
+MANUAL_DIR = ROOT / "manual_menu"
+
+PAGE_URL = os.environ.get("MENU_PAGE_URL", "https://www.kobatsiaris.gr/menu-duth")
+MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash"
+API_BASE = os.environ.get(
+    "GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta"
+)
+KEEP_DAYS = 60  # εβδομάδες που τελείωσαν πριν από τόσες μέρες αφαιρούνται
+DAYS = ["Δευ", "Τρι", "Τετ", "Πεμ", "Παρ", "Σαβ", "Κυρ"]
+MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+
+PROMPT = """Η εικόνα είναι το εβδομαδιαίο μενού φοιτητικής λέσχης: πίνακας με 7 στήλες,
+Δευτέρα έως Κυριακή. Αντέγραψε τα περιεχόμενα στο JSON που ζητείται.
+
+Κανόνες:
+- Αν η εικόνα δεν είναι τέτοιος πίνακας, βάλε isMenu=false και άδεια λίστα days.
+- weekStart και weekEnd: οι ημερομηνίες του τίτλου, σε μορφή ΗΗ/ΜΜ/ΕΕΕΕ.
+- days: ακριβώς 7 στοιχεία, με τη σειρά Δευ, Τρι, Τετ, Πεμ, Παρ, Σαβ, Κυρ.
+- lunch είναι το ΓΕΥΜΑ και dinner το ΔΕΙΠΝΟ. Αγνόησε το πρωινό.
+- firstMeal: το «Πρώτο Πιάτο».
+- mainMeals: όλα τα «Κυρίως Πιάτο» της στήλης, ένα στοιχείο ανά κελί.
+- sideDishes: το τυρί, αν το κελί δεν είναι κενό, και μετά το ψωμί.
+- salads: η γραμμή της σαλάτας. dessert: το φρούτο ή το γλυκό.
+- Πρόσεξε να μη μετακινηθεί πιάτο σε διπλανή στήλη. Κενό κελί σημαίνει ότι δεν υπάρχει.
+- Ένωσε λέξεις που έσπασαν από τη στοίχιση («φο ύρνου» γίνεται «φούρνου»), αφαίρεσε
+  τους αστερίσκους και μη συμπληρώσεις τίποτα που δεν φαίνεται.
+- closed=true μόνο αν η λέσχη είναι κλειστή εκείνη τη μέρα ή η στήλη είναι όλη κενή."""
+
+_STR = {"type": "string"}
+_LIST = {"type": "array", "items": _STR}
+_MEAL = {
+    "type": "object",
+    "properties": {
+        "firstMeal": _STR, "mainMeals": _LIST, "sideDishes": _LIST,
+        "salads": _LIST, "dessert": _STR,
+    },
+    "required": ["firstMeal", "mainMeals", "sideDishes", "salads", "dessert"],
+}
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "isMenu": {"type": "boolean"}, "weekStart": _STR, "weekEnd": _STR,
+        "days": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"day": _STR, "closed": {"type": "boolean"},
+                           "lunch": _MEAL, "dinner": _MEAL},
+            "required": ["day", "closed", "lunch", "dinner"],
+        }},
+    },
+    "required": ["isMenu", "weekStart", "weekEnd", "days"],
+}
+
+
+class MenuError(Exception):
+    """Το αποτέλεσμα δεν είναι αξιόπιστο και δεν πρέπει να δημοσιευτεί."""
+
+
+def http(url, data=None, headers=None, tries=3):
+    headers = {"User-Agent": "katipsinetai-menu-bot", **(headers or {})}
+    for attempt in range(tries):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as err:
+            if err.code not in (429, 500, 502, 503, 504) or attempt == tries - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == tries - 1:
+                raise
+        time.sleep(15 * (attempt + 1))
+
+
+def find_image_urls(html):
+    found = re.findall(r'src="([^"]*/portal-img/[^"]+\.(?:png|jpe?g|webp))"', html, re.I)
+    return list(dict.fromkeys(urljoin(PAGE_URL, src) for src in found))
+
+
+def read_image(image, mime, api_key):
+    def body(config):
+        return json.dumps({
+            "contents": [{"parts": [
+                {"inline_data": {"mime_type": mime, "data": base64.b64encode(image).decode()}},
+                {"text": PROMPT},
+            ]}],
+            "generationConfig": config,
+        }).encode()
+
+    url = f"{API_BASE}/models/{MODEL}:generateContent"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+    try:
+        raw = http(url, body({"responseFormat": {"text": {
+            "mimeType": "application/json", "schema": SCHEMA}}}), headers)
+    except urllib.error.HTTPError as err:
+        if err.code != 400:
+            raise
+        # Παλιότερη ονομασία των ίδιων ρυθμίσεων
+        raw = http(url, body({"responseMimeType": "application/json",
+                              "responseJsonSchema": SCHEMA}), headers)
+    try:
+        parts = json.loads(raw)["candidates"][0]["content"]["parts"]
+        return json.loads("".join(p.get("text", "") for p in parts if not p.get("thought")))
+    except (KeyError, IndexError, ValueError) as err:
+        raise MenuError(f"μη αναμενόμενη απάντηση από το μοντέλο: {err!r}")
+
+
+def clean(text):
+    return re.sub(r"\s+", " ", str(text).replace("*", "")).strip()
+
+
+def clean_meal(meal, where):
+    def items(key):
+        return [c for c in map(clean, meal[key]) if c]
+
+    result = {
+        "firstMeal": clean(meal["firstMeal"]), "mainMeals": items("mainMeals"),
+        "sideDishes": items("sideDishes"), "salads": items("salads"),
+        "dessert": clean(meal["dessert"]),
+    }
+    if not result["firstMeal"]:
+        raise MenuError(f"{where}: λείπει το πρώτο πιάτο")
+    if not 1 <= len(result["mainMeals"]) <= 4:
+        raise MenuError(f"{where}: βρέθηκαν {len(result['mainMeals'])} κυρίως πιάτα")
+    return result
+
+
+def fmt(day):
+    return day.strftime("%d/%m/%Y")
+
+
+def parse_date(text):
+    return datetime.strptime(text.strip(), "%d/%m/%Y").date()
+
+
+def build_week(data, today):
+    """Ελέγχει την απάντηση και τη φέρνει στη μορφή που διαβάζει η εφαρμογή."""
+    try:
+        start, end = parse_date(data["weekStart"]), parse_date(data["weekEnd"])
+        if start.weekday() != 0 or end != start + timedelta(days=6):
+            raise MenuError(f"λάθος εβδομάδα: {fmt(start)} - {fmt(end)}")
+        if not -60 <= (start - today).days <= 90:
+            raise MenuError(f"η ημερομηνία {fmt(start)} απέχει πολύ από σήμερα")
+        if [d["day"] for d in data["days"]] != DAYS:
+            raise MenuError("δεν βρέθηκαν και οι 7 ημέρες με τη σωστή σειρά")
+        days = {}
+        for i, info in enumerate(data["days"]):
+            if info["closed"]:
+                continue
+            # Η ημερομηνία υπολογίζεται εδώ, δεν την αποφασίζει το μοντέλο
+            days[DAYS[i]] = {
+                "date": fmt(start + timedelta(days=i)),
+                "lunch": clean_meal(info["lunch"], f"{DAYS[i]} μεσημέρι"),
+                "dinner": clean_meal(info["dinner"], f"{DAYS[i]} βράδυ"),
+            }
+    except (KeyError, TypeError, ValueError) as err:
+        raise MenuError(f"ελλιπή δεδομένα: {err!r}")
+    if not days:
+        raise MenuError("όλες οι ημέρες βγήκαν κλειστές")
+    return {"weekRange": f"{fmt(start)} - {fmt(end)}", "days": days}
+
+
+def week_dates(week):
+    start, end = week["weekRange"].split(" - ")
+    return parse_date(start), parse_date(end)
+
+
+def merge(old, new, today):
+    weeks = {w["weekRange"]: w for w in old}
+    weeks.update({w["weekRange"]: w for w in new})
+    ordered = sorted(weeks.values(), key=week_dates)
+    recent = [w for w in ordered if week_dates(w)[1] >= today - timedelta(days=KEEP_DAYS)]
+    return recent or ordered[-1:]
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def main():
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print("::error::Λείπει το GEMINI_API_KEY (Settings > Secrets and variables > Actions)")
+        return 1
+
+    today = date.today()
+    done = json.loads(STATE_FILE.read_text("utf-8")) if STATE_FILE.exists() else []
+    errors, images, new_weeks = [], [], []
+
+    try:
+        urls = find_image_urls(http(PAGE_URL).decode("utf-8", "replace"))
+        if not urls:
+            errors.append("Δεν βρέθηκαν εικόνες στη σελίδα. Μάλλον άλλαξε η δομή της.")
+        for url in urls:
+            images.append((url, Path(url).suffix.lower(), http(url)))
+    except OSError as err:
+        errors.append(f"Δεν άνοιξε η σελίδα του μενού: {err}")
+
+    # Τελευταίες, ώστε η δική σου εικόνα να υπερισχύει για την ίδια εβδομάδα
+    for path in sorted(MANUAL_DIR.glob("*")):
+        if path.suffix.lower() in MIME:
+            images.append((path.name, path.suffix.lower(), path.read_bytes()))
+
+    for name, suffix, content in images:
+        digest = hashlib.sha256(content).hexdigest()
+        if digest in done:
+            continue
+        print(f"Νέα εικόνα: {name}")
+        try:
+            data = read_image(content, MIME[suffix], api_key)
+            if data.get("isMenu"):
+                new_weeks.append(build_week(data, today))
+                print(f"  OK: {new_weeks[-1]['weekRange']}")
+            else:
+                print("  Δεν είναι μενού, αγνοείται")
+            done.append(digest)
+        except (MenuError, OSError) as err:
+            errors.append(f"{name}: {err}")
+
+    if new_weeks:
+        old = json.loads(MENU_FILE.read_text("utf-8"))["weeks"] if MENU_FILE.exists() else []
+        save(MENU_FILE, {"weeks": merge(old, new_weeks, today)})
+    elif not errors:
+        print("Κανένα νέο μενού.")
+    save(STATE_FILE, done[-200:])
+
+    for message in errors:
+        print(f"::error::{message}")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -20,7 +20,8 @@ from urllib.parse import urljoin
 
 ROOT = Path(__file__).resolve().parent.parent
 MENU_FILE = ROOT / "app/src/main/assets/menu.json"
-STATE_FILE = ROOT / "scripts/processed_images.json"
+STATE_FILE = ROOT / "scripts/verified_images.json"  # όσες διαβάστηκαν με διπλό έλεγχο
+OLD_STATE_FILE = ROOT / "scripts/processed_images.json"
 MANUAL_DIR = ROOT / "manual_menu"
 
 PAGE_URL = os.environ.get("MENU_PAGE_URL", "https://www.kobatsiaris.gr/menu-duth")
@@ -28,6 +29,7 @@ PAGE_URL = os.environ.get("MENU_PAGE_URL", "https://www.kobatsiaris.gr/menu-duth
 MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
 if os.environ.get("GEMINI_MODEL"):
     MODELS.insert(0, os.environ["GEMINI_MODEL"])
+RANK = list(MODELS)  # σειρά προτίμησης όταν οι αναγνώσεις διαφωνούν
 MAX_SECONDS = 13 * 60  # μετά από τόσο δεν ξεκινά νέα προσπάθεια (όριο workflow: 20 λεπτά)
 STARTED = time.monotonic()
 API_BASE = os.environ.get(
@@ -50,6 +52,7 @@ PROMPT = """Η εικόνα είναι το εβδομαδιαίο μενού φ
 - sideDishes: το τυρί, αν το κελί δεν είναι κενό, και μετά το ψωμί.
 - salads: η γραμμή της σαλάτας. dessert: το φρούτο ή το γλυκό.
 - Πρόσεξε να μη μετακινηθεί πιάτο σε διπλανή στήλη. Κενό κελί σημαίνει ότι δεν υπάρχει.
+- Έλεγξε τη γραμμή του τυριού ξεχωριστά για κάθε στήλη. Σε κάποιες το κελί είναι κενό.
 - Ένωσε λέξεις που έσπασαν από τη στοίχιση («φο ύρνου» γίνεται «φούρνου»), αφαίρεσε
   τους αστερίσκους και μη συμπληρώσεις τίποτα που δεν φαίνεται.
 - closed=true μόνο αν η λέσχη είναι κλειστή εκείνη τη μέρα ή η στήλη είναι όλη κενή."""
@@ -132,7 +135,7 @@ def read_image(image, mime, api_key):
                 continue
             MODELS.remove(model)
             MODELS.insert(0, model)
-            return data
+            return data, model
     raise last
 
 
@@ -240,6 +243,94 @@ def build_week(data, today):
     return {"weekRange": f"{fmt(start)} - {fmt(end)}", "days": days}
 
 
+def same(value):
+    """Για σύγκριση: αγνοεί τόνους, κεφαλαία, κενά και το «κ» αντί για «και»."""
+    if isinstance(value, list):
+        return tuple(same(v) for v in value)
+    if not isinstance(value, str):
+        return value
+    plain = unicodedata.normalize("NFD", value.lower())
+    plain = "".join(c for c in plain if not unicodedata.combining(c))
+    return "".join("και" if word == "κ" else word for word in plain.split())
+
+
+def vote(values, where, doubts):
+    """Η τιμή που συμφωνούν οι περισσότεροι. Σε ισοπαλία, του καλύτερου μοντέλου (πρώτη)."""
+    keys = [same(v) for v in values]
+    best = max(keys, key=keys.count)  # σε ισοπαλία η max κρατά την πρώτη
+    if len(values) > 1 and keys.count(best) == 1:
+        doubts.append(f"{where}: " + " ή ".join(str(v) for v in values))
+    return values[keys.index(best)]
+
+
+def combine(weeks, doubts):
+    """Ενώνει τις αναγνώσεις της ίδιας εικόνας πεδίο προς πεδίο."""
+    week_range = vote([w["weekRange"] for w in weeks], "εβδομάδα", doubts)
+    weeks = [w for w in weeks if w["weekRange"] == week_range]
+    days = {}
+    for day in DAYS:
+        if not vote([day in w["days"] for w in weeks], f"{day} ανοιχτά", doubts):
+            continue
+        reads = [w["days"][day] for w in weeks if day in w["days"]]
+        days[day] = {"date": reads[0]["date"]}
+        for name, label in (("lunch", "μεσημέρι"), ("dinner", "βράδυ")):
+            meals, where = [r[name] for r in reads], f"{day} {label}"
+            meal = {}
+            for key in ("firstMeal", "mainMeals", "sideDishes", "salads", "dessert"):
+                values = [m[key] for m in meals]
+                if isinstance(values[0], list):
+                    size = vote([len(v) for v in values], f"{where} πλήθος {key}", doubts)
+                    values = [v for v in values if len(v) == size]
+                    meal[key] = [vote([v[i] for v in values], where, doubts) for i in range(size)]
+                else:
+                    meal[key] = vote(values, where, doubts)
+            days[day][name] = meal
+    return {"weekRange": week_range, "days": days}
+
+
+def read_week(image, mime, api_key, today):
+    """Διαβάζει την εικόνα δύο φορές, και τρίτη αν οι δύο διαφέρουν.
+
+    Επιστρέφει (εβδομάδα ή None αν δεν είναι μενού, αν έγινε διπλός έλεγχος).
+    """
+    reads, last = [], None
+    for _ in range(5):
+        if len(reads) == 3 or (len(reads) == 2 and same_week(reads[0][1], reads[1][1])):
+            break
+        try:
+            data, model = read_image(image, mime, api_key)
+        except MenuError as err:  # π.χ. τέλος χρόνου: κράτα όσες αναγνώσεις έγιναν
+            last = err
+            break
+        try:
+            week = build_week(data, today) if data.get("isMenu") else None
+        except MenuError as err:
+            print(f"  {model}: απορρίφθηκε, {err}")
+            last = err
+            continue
+        print(f"  Ανάγνωση {len(reads) + 1}: {model}")
+        reads.append((RANK.index(model), week))
+    if not reads:
+        raise last
+    reads.sort(key=lambda item: item[0])
+    weeks = [week for _, week in reads if week]
+    if len(weeks) * 2 < len(reads) or not weeks:
+        return None, len(reads) > 1
+    doubts = []
+    result = combine(weeks, doubts)
+    for doubt in doubts:
+        print(f"::warning::{result['weekRange']}, δες το με το μάτι: {doubt}")
+    return result, len(weeks) > 1
+
+
+def same_week(a, b):
+    doubts = []
+    if a is None or b is None:
+        return a is b
+    combine([a, b], doubts)
+    return not doubts
+
+
 def week_dates(week):
     start, end = week["weekRange"].split(" - ")
     return parse_date(start), parse_date(end)
@@ -287,13 +378,16 @@ def main():
             continue
         print(f"Νέα εικόνα: {name}")
         try:
-            data = read_image(content, MIME[suffix], api_key)
-            if data.get("isMenu"):
-                new_weeks.append(build_week(data, today))
-                print(f"  OK: {new_weeks[-1]['weekRange']}")
+            week, verified = read_week(content, MIME[suffix], api_key, today)
+            if week:
+                new_weeks.append(week)
+                print(f"  OK: {week['weekRange']}")
             else:
                 print("  Δεν είναι μενού, αγνοείται")
-            done.append(digest)
+            if verified:
+                done.append(digest)
+            else:
+                print(f"::warning::{name}: διαβάστηκε μία φορά, θα επαληθευτεί στον επόμενο έλεγχο")
         except (MenuError, OSError) as err:
             errors.append(f"{name}: {err}")
 
@@ -303,6 +397,7 @@ def main():
     elif not errors:
         print("Κανένα νέο μενού.")
     save(STATE_FILE, done[-200:])
+    OLD_STATE_FILE.unlink(missing_ok=True)
 
     for message in errors:
         print(f"::error::{message}")

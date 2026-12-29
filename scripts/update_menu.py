@@ -24,7 +24,12 @@ STATE_FILE = ROOT / "scripts/processed_images.json"
 MANUAL_DIR = ROOT / "manual_menu"
 
 PAGE_URL = os.environ.get("MENU_PAGE_URL", "https://www.kobatsiaris.gr/menu-duth")
-MODEL = os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash"
+# Αν ένα μοντέλο είναι φορτωμένο ή καταργηθεί, δοκιμάζεται το επόμενο
+MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
+if os.environ.get("GEMINI_MODEL"):
+    MODELS.insert(0, os.environ["GEMINI_MODEL"])
+MAX_SECONDS = 13 * 60  # μετά από τόσο δεν ξεκινά νέα προσπάθεια (όριο workflow: 20 λεπτά)
+STARTED = time.monotonic()
 API_BASE = os.environ.get(
     "GEMINI_API_BASE", "https://generativelanguage.googleapis.com/v1beta"
 )
@@ -99,6 +104,10 @@ def find_image_urls(html):
     return list(dict.fromkeys(urljoin(PAGE_URL, src) for src in found))
 
 
+class Unavailable(MenuError):
+    """Το μοντέλο δεν απάντησε, αξίζει να δοκιμαστεί άλλο."""
+
+
 def google_error(err, api_key):
     """Ο λόγος που έδωσε η Google, χωρίς το κλειδί (τα logs είναι δημόσια)."""
     try:
@@ -109,6 +118,25 @@ def google_error(err, api_key):
 
 
 def read_image(image, mime, api_key):
+    """Δοκιμάζει όλα τα μοντέλα, δύο γύρους. Όποιο απαντήσει μπαίνει πρώτο για τις επόμενες."""
+    last = MenuError("τελείωσε ο χρόνος, θα ξαναδοκιμαστεί στον επόμενο έλεγχο")
+    for _ in range(2):
+        for model in list(MODELS):
+            if time.monotonic() - STARTED > MAX_SECONDS:
+                raise last
+            try:
+                data = ask_model(model, image, mime, api_key)
+            except Unavailable as err:
+                print(f"  {err}")
+                last = err
+                continue
+            MODELS.remove(model)
+            MODELS.insert(0, model)
+            return data
+    raise last
+
+
+def ask_model(model, image, mime, api_key):
     as_text = PROMPT + "\n\nΑπάντησε μόνο με JSON αυτού του σχήματος:\n" + json.dumps(SCHEMA)
     # Αν το API απορρίψει την πρώτη μορφή, δοκιμάζονται οι επόμενες
     # Η αντιγραφή πίνακα δεν θέλει πολλή «σκέψη», που κάνει την απάντηση να αργεί
@@ -118,7 +146,7 @@ def read_image(image, mime, api_key):
         (PROMPT, {"responseMimeType": "application/json", "responseJsonSchema": SCHEMA, **fast}),
         (as_text, {"responseMimeType": "application/json"}),
     ]
-    url = f"{API_BASE}/models/{MODEL}:generateContent"
+    url = f"{API_BASE}/models/{model}:generateContent"
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     raw = None
     for prompt, config in attempts:
@@ -130,13 +158,17 @@ def read_image(image, mime, api_key):
             "generationConfig": config,
         }).encode()
         try:
-            raw = http(url, body, headers, tries=2, timeout=180)
+            raw = http(url, body, headers, tries=1, timeout=100)
             break
         except urllib.error.HTTPError as err:
             reason = google_error(err, api_key)
-            print(f"  Gemini {err.code}: {reason}")
+            if err.code in (404, 429) or err.code >= 500:
+                raise Unavailable(f"{model}: {err.code} {reason}")
+            print(f"  {model}: {err.code} {reason}")
             if err.code != 400 or "api key" in reason.lower():
                 raise MenuError(f"Gemini {err.code}: {reason}")
+        except OSError as err:
+            raise Unavailable(f"{model}: δεν απάντησε εγκαίρως ({err})")
     if raw is None:
         raise MenuError(f"Gemini 400: {reason}")
     try:

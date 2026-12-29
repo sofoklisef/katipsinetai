@@ -294,7 +294,7 @@ fun WeeklyMenuScreen(modifier: Modifier = Modifier) {
             verticalArrangement = Arrangement.Top
         ) {
             Text(
-                text = "Κάτι Ψήνεται",
+                text = "My Lesxi",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.ExtraBold,
                 color = Color(0xFF1F1F1F)
@@ -350,7 +350,7 @@ fun WeeklyMenuScreen(modifier: Modifier = Modifier) {
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Text(
-                    text = "Today",
+                    text = "Σήμερα",
                     fontWeight = FontWeight.Bold
                 )
             }

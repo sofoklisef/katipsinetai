@@ -24,6 +24,8 @@ STATE_FILE = ROOT / "scripts/verified_images.json"  # όσες διαβάστη�
 OLD_STATE_FILE = ROOT / "scripts/processed_images.json"
 MANUAL_DIR = ROOT / "manual_menu"
 
+WORDS_FILE = ROOT / "scripts/words.txt"
+
 PAGE_URL = os.environ.get("MENU_PAGE_URL", "https://www.kobatsiaris.gr/menu-duth")
 # Αν ένα μοντέλο είναι φορτωμένο ή καταργηθεί, δοκιμάζεται το επόμενο
 MODELS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"]
@@ -181,18 +183,66 @@ def ask_model(model, image, mime, api_key):
         raise MenuError(f"μη αναμενόμενη απάντηση από το μοντέλο: {err!r}")
 
 
+def no_accents(text):
+    plain = unicodedata.normalize("NFD", text)
+    return unicodedata.normalize("NFC", "".join(c for c in plain if not unicodedata.combining(c)))
+
+
+def load_words():
+    lines = WORDS_FILE.read_text("utf-8").splitlines() if WORDS_FILE.exists() else []
+    words = [w.strip().lower() for w in lines if w.strip() and not w.startswith("#")]
+    return {no_accents(w): w for w in words}
+
+
+WORDS = load_words()  # άτονη μορφή -> σωστή μορφή
+
+
+def one_letter_off(a, b):
+    """True αν διαφέρουν σε ένα γράμμα, όχι το τελευταίο (εκεί αλλάζει απλώς η κατάληξη)."""
+    if a[-1] != b[-1] or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b)) == 1
+    short, long = sorted((a, b), key=len)
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+def fix_word(word):
+    plain = no_accents(word.lower())
+    right = WORDS.get(plain)
+    if right is None and len(plain) >= 6:
+        close = [w for key, w in WORDS.items() if one_letter_off(plain, key)]
+        right = close[0] if len(close) == 1 else None
+    if right is None or word == word.upper() and len(word) > 1:
+        return word
+    return right.capitalize() if word[0].isupper() else right
+
+
+def fix_spelling(text):
+    """Ενώνει σπασμένες λέξεις («φο ύρνου») και διορθώνει όσες μοιάζουν με γνωστές."""
+    words = []
+    for word in re.sub(r"\)(?=\w)", ") ", text).split():
+        if words and words[-1].isalpha() and word.isalpha():
+            known = [no_accents(w.lower()) in WORDS for w in (words[-1], word)]
+            if not all(known) and no_accents((words[-1] + word).lower()) in WORDS:
+                words[-1] += word
+                continue
+        words.append("και" if word == "κ" else word)
+    return re.sub(r"[^\W\d_]+", lambda m: fix_word(m.group()), " ".join(words))
+
+
 def clean(text):
     return re.sub(r"\s+", " ", str(text).replace("*", "")).strip()
 
 
 def clean_meal(meal, where):
     def items(key):
-        return [c for c in map(clean, meal[key]) if c]
+        return [fix_spelling(c) for c in map(clean, meal[key]) if c]
 
     result = {
-        "firstMeal": clean(meal["firstMeal"]), "mainMeals": items("mainMeals"),
+        "firstMeal": fix_spelling(clean(meal["firstMeal"])), "mainMeals": items("mainMeals"),
         "sideDishes": items("sideDishes"), "salads": items("salads"),
-        "dessert": clean(meal["dessert"]),
+        "dessert": fix_spelling(clean(meal["dessert"])),
     }
     if not result["firstMeal"]:
         raise MenuError(f"{where}: λείπει το πρώτο πιάτο")
@@ -331,6 +381,17 @@ def same_week(a, b):
     return not doubts
 
 
+def respell(week):
+    """Διορθώνει την ορθογραφία και σε εβδομάδες που είναι ήδη στο αρχείο."""
+    for info in week["days"].values():
+        for name in ("lunch", "dinner"):
+            info[name] = {
+                key: [fix_spelling(v) for v in value] if isinstance(value, list) else fix_spelling(value)
+                for key, value in info[name].items()
+            }
+    return week
+
+
 def week_dates(week):
     start, end = week["weekRange"].split(" - ")
     return parse_date(start), parse_date(end)
@@ -391,10 +452,11 @@ def main():
         except (MenuError, OSError) as err:
             errors.append(f"{name}: {err}")
 
-    if new_weeks:
-        old = json.loads(MENU_FILE.read_text("utf-8"))["weeks"] if MENU_FILE.exists() else []
+    text = MENU_FILE.read_text("utf-8") if MENU_FILE.exists() else '{"weeks": []}'
+    old = [respell(week) for week in json.loads(text)["weeks"]]
+    if new_weeks or old != json.loads(text)["weeks"]:
         save(MENU_FILE, {"weeks": merge(old, new_weeks, today)})
-    elif not errors:
+    if not new_weeks and not errors:
         print("Κανένα νέο μενού.")
     save(STATE_FILE, done[-200:])
     OLD_STATE_FILE.unlink(missing_ok=True)

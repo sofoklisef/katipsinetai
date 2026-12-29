@@ -12,7 +12,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.katipsineai"
+        applicationId = "gr.mylesxi.app"
         minSdk = 24
         targetSdk = 36
         versionCode = 1

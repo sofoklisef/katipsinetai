@@ -1,16 +1,20 @@
 package com.example.katipsineai
 
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,14 +22,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.Button
@@ -33,8 +35,8 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,16 +45,20 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.katipsineai.ui.theme.KatipsinetaiTheme
 import org.json.JSONObject
 import java.text.SimpleDateFormat
@@ -196,16 +202,62 @@ fun findCurrentWeek(weeks: List<WeekMenu>): WeekMenu? {
     return null
 }
 
+private val Purple = Color(0xFF5E35B1)
+private val TextDark = Color(0xFF1F1B2E)
+private val TextMuted = Color(0xFF5B5470)
+
+private val dayKeys = listOf("Δευ", "Τρι", "Τετ", "Πεμ", "Παρ", "Σαβ", "Κυρ")
+
+private val monthNames = listOf(
+    "Ιανουαρίου", "Φεβρουαρίου", "Μαρτίου", "Απριλίου", "Μαΐου", "Ιουνίου",
+    "Ιουλίου", "Αυγούστου", "Σεπτεμβρίου", "Οκτωβρίου", "Νοεμβρίου", "Δεκεμβρίου"
+)
+
+/** Η ημερομηνία κάθε μέρας της εβδομάδας, από Δευτέρα έως Κυριακή. */
+private fun datesOf(week: WeekMenu): List<Calendar> {
+    val monday = parseDate(week.weekRange.substringBefore(" - ").trim())
+    return dayKeys.indices.map { offset ->
+        Calendar.getInstance().apply {
+            time = monday
+            add(Calendar.DAY_OF_MONTH, offset)
+        }
+    }
+}
+
+private fun dayNumber(date: Calendar): Int = date.get(Calendar.DAY_OF_MONTH)
+
+private fun monthName(date: Calendar): String = monthNames[date.get(Calendar.MONTH)]
+
+/** Π.χ. «21 – 27 Δεκεμβρίου» ή «28 Δεκεμβρίου – 3 Ιανουαρίου». */
+private fun weekTitle(dates: List<Calendar>): String {
+    val first = dates.first()
+    val last = dates.last()
+    val start = if (first.get(Calendar.MONTH) == last.get(Calendar.MONTH)) {
+        "${dayNumber(first)}"
+    } else {
+        "${dayNumber(first)} ${monthName(first)}"
+    }
+    return "$start – ${dayNumber(last)} ${monthName(last)}"
+}
+
+private fun isToday(date: Calendar): Boolean {
+    val now = Calendar.getInstance()
+    return now.get(Calendar.YEAR) == date.get(Calendar.YEAR) &&
+        now.get(Calendar.DAY_OF_YEAR) == date.get(Calendar.DAY_OF_YEAR)
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // Το φόντο είναι πάντα ανοιχτόχρωμο, άρα θέλει πάντα σκούρα εικονίδια πάνω
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+        )
         setContent {
-            KatipsinetaiTheme {
+            KatipsinetaiTheme(darkTheme = false) {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    WeeklyMenuScreen(
-                        modifier = Modifier.padding(innerPadding)
-                    )
+                    WeeklyMenuScreen(contentPadding = innerPadding)
                 }
             }
         }
@@ -213,66 +265,38 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun WeeklyMenuScreen(modifier: Modifier = Modifier) {
+fun WeeklyMenuScreen(contentPadding: PaddingValues = PaddingValues(0.dp)) {
     val context = LocalContext.current
     var weeks by remember { mutableStateOf(MenuRepository.loadLocal(context)) }
-    val todayDay = getTodayShortDay()
 
     // Δείχνει αμέσως το αποθηκευμένο μενού και το ανανεώνει μόλις κατέβει το νέο
     LaunchedEffect(Unit) {
         MenuRepository.download(context)?.let { weeks = it }
     }
 
+    // Η τρέχουσα εβδομάδα ή, αν δεν έχει βγει μενού, η τελευταία διαθέσιμη
     val thisWeek = findCurrentWeek(weeks)
+    val homeIndex = weeks.indexOfFirst { it.weekRange == thisWeek?.weekRange }
+        .let { if (it >= 0) it else weeks.lastIndex.coerceAtLeast(0) }
 
-    var currentWeekIndex by remember(weeks) {
-        mutableStateOf(
-            weeks.indexOfFirst { it.weekRange == thisWeek?.weekRange }
-                .let { if (it >= 0) it else weeks.lastIndex.coerceAtLeast(0) }
-        )
-    }
+    var weekIndex by remember(weeks) { mutableStateOf(homeIndex) }
+    var selectedDay by remember { mutableStateOf(getTodayShortDay()) }
 
-    val currentWeek = weeks.getOrNull(currentWeekIndex)
-
-    if (currentWeek == null) {
-        Column(
-            modifier = modifier
-                .fillMaxSize()
-                .padding(16.dp)
-        ) {
-            Text("Δεν βρέθηκε διαθέσιμο μενού.")
-        }
-        return
-    }
-
-    var selectedDay by remember(weeks, currentWeekIndex) {
-        mutableStateOf(
-            if (currentWeek.days.containsKey(todayDay)) {
-                todayDay
-            } else {
-                currentWeek.days.keys.firstOrNull() ?: "Δευ"
-            }
-        )
-    }
-
-    if (!currentWeek.days.containsKey(selectedDay)) {
-        selectedDay = currentWeek.days.keys.firstOrNull() ?: "Δευ"
-    }
-
-    val selectedMeals = currentWeek.days[selectedDay]
-    val dayList = currentWeek.days.keys.toList()
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(selectedDay) {
-        val index = dayList.indexOf(selectedDay)
-        if (index >= 0) {
-            listState.animateScrollToItem(index)
+    val moveDay: (Int) -> Unit = { step ->
+        val next = dayKeys.indexOf(selectedDay) + step
+        if (next in dayKeys.indices) {
+            selectedDay = dayKeys[next]
+        } else if (next < 0 && weekIndex > 0) {
+            weekIndex -= 1
+            selectedDay = dayKeys.last()
+        } else if (next > dayKeys.lastIndex && weekIndex < weeks.lastIndex) {
+            weekIndex += 1
+            selectedDay = dayKeys.first()
         }
     }
+    val currentMoveDay by rememberUpdatedState(moveDay)
 
-    Box(
-        modifier = modifier.fillMaxSize()
-    ) {
+    Box(modifier = Modifier.fillMaxSize()) {
         Image(
             painter = painterResource(id = R.drawable.bg_lesxi),
             contentDescription = null,
@@ -289,152 +313,169 @@ fun WeeklyMenuScreen(modifier: Modifier = Modifier) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .pointerInput(Unit) {
+                    // Σύρσιμο αριστερά ή δεξιά: επόμενη ή προηγούμενη μέρα
+                    var dragged = 0f
+                    detectHorizontalDragGestures(
+                        onDragStart = { dragged = 0f },
+                        onDragEnd = {
+                            val limit = 60.dp.toPx()
+                            if (dragged <= -limit) {
+                                currentMoveDay(1)
+                            } else if (dragged >= limit) {
+                                currentMoveDay(-1)
+                            }
+                        },
+                        onHorizontalDrag = { _, amount -> dragged += amount }
+                    )
+                }
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.Top
+                .padding(contentPadding)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            Text(
-                text = "My Lesxi",
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.ExtraBold,
-                color = Color(0xFF1F1F1F)
-            )
-
-            Spacer(modifier = Modifier.height(6.dp))
-
-            Text(
-                text = "Εβδομαδιαίο μενού λέσχης",
-                style = MaterialTheme.typography.bodyLarge,
-                color = Color(0xFF333333)
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = currentWeek.weekRange,
-                style = MaterialTheme.typography.bodyMedium,
-                color = Color(0xFF666666)
-            )
-
-            Spacer(modifier = Modifier.height(4.dp))
-
-            Text(
-                text = "Εβδομάδα ${currentWeekIndex + 1} από ${weeks.size}",
-                style = MaterialTheme.typography.bodySmall,
-                color = Color(0xFF777777)
-            )
-
-            if (thisWeek == null) {
-                Spacer(modifier = Modifier.height(4.dp))
-
-                Text(
-                    text = "Δεν έχει βγει μενού για αυτή την εβδομάδα.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = Color(0xFFB00020)
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            OutlinedButton(
-                enabled = thisWeek != null,
-                onClick = {
-                    val todayWeek = findCurrentWeek(weeks)
-                    val todayWeekIndex = weeks.indexOfFirst { it.weekRange == todayWeek?.weekRange }
-                    if (todayWeekIndex >= 0) {
-                        currentWeekIndex = todayWeekIndex
-                        selectedDay = todayDay
-                    }
-                },
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text(
-                    text = "Σήμερα",
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Button(
-                    onClick = {
-                        if (currentWeekIndex > 0) {
-                            currentWeekIndex -= 1
-                        }
-                    },
-                    enabled = currentWeekIndex > 0,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (currentWeekIndex > 0) Color(0xFF5E35B1) else Color(0xFFD9D9D9),
-                        disabledContainerColor = Color(0xFFD6D6D6),
-                        disabledContentColor = Color(0xFF424242)
-                    )
-                ) {
-                    Text("Προηγούμενη εβδομάδα")
+            Header(
+                onToday = {
+                    weekIndex = homeIndex
+                    selectedDay = getTodayShortDay()
                 }
+            )
 
-                Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-                Button(
-                    onClick = {
-                        if (currentWeekIndex < weeks.lastIndex) {
-                            currentWeekIndex += 1
-                        }
-                    },
-                    enabled = currentWeekIndex < weeks.lastIndex,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (currentWeekIndex < weeks.lastIndex) Color(0xFF5E35B1) else Color(0xFFD9D9D9),
-                        disabledContainerColor = Color(0xFFD6D6D6),
-                        disabledContentColor = Color(0xFF424242)
-                    )
+            val week = weeks.getOrNull(weekIndex)
+
+            if (week == null) {
+                NoticeBox(text = "Δεν βρέθηκε διαθέσιμο μενού. Έλεγξε τη σύνδεσή σου.")
+            } else {
+                val dates = datesOf(week)
+                val dayIndex = dayKeys.indexOf(selectedDay).coerceAtLeast(0)
+                val date = dates[dayIndex]
+                val meals = week.days[selectedDay]
+
+                WeekSelector(
+                    title = weekTitle(dates),
+                    hasPrevious = weekIndex > 0,
+                    hasNext = weekIndex < weeks.lastIndex,
+                    onPrevious = { weekIndex -= 1 },
+                    onNext = { weekIndex += 1 }
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text("Επόμενη εβδομάδα")
-                }
-            }
-
-            Spacer(modifier = Modifier.height(20.dp))
-
-            LazyRow(state = listState) {
-                itemsIndexed(dayList) { index, day ->
-                    DayChip(
-                        day = day,
-                        selected = day == selectedDay,
-                        onClick = { selectedDay = day }
-                    )
-
-                    if (index < dayList.lastIndex) {
-                        Spacer(modifier = Modifier.width(8.dp))
+                    dayKeys.forEachIndexed { index, key ->
+                        DayCell(
+                            name = key,
+                            number = dayNumber(dates[index]),
+                            selected = index == dayIndex,
+                            today = isToday(dates[index]),
+                            onClick = { selectedDay = key },
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(20.dp))
+                if (thisWeek == null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    NoticeBox(text = "Δεν έχει βγει ακόμα το νέο μενού.")
+                }
 
-            if (selectedMeals != null) {
-                ExpandableMealCard(
-                    title = "Μεσημεριανό",
-                    dayText = "$selectedDay ${selectedMeals.date}",
-                    meal = selectedMeals.lunch
-                )
+                Spacer(modifier = Modifier.height(18.dp))
+
+                if (meals == null) {
+                    NoticeBox(text = "Δεν υπάρχει μενού για αυτή τη μέρα. Ίσως η λέσχη είναι κλειστή.")
+                } else {
+                    // Μόνο για σήμερα: μέχρι τις 16:00 τονίζεται το μεσημεριανό, μετά το βραδινό
+                    val beforeFour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY) < 16
+                    val today = isToday(date)
+
+                    MealCard(
+                        title = "☀️  Μεσημεριανό",
+                        meal = meals.lunch,
+                        highlighted = today && beforeFour
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    MealCard(
+                        title = "🌙  Βραδινό",
+                        meal = meals.dinner,
+                        highlighted = today && !beforeFour
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(16.dp))
+            }
+        }
+    }
+}
 
-                ExpandableMealCard(
-                    title = "Βραδινό",
-                    dayText = "$selectedDay ${selectedMeals.date}",
-                    meal = selectedMeals.dinner
+@Composable
+private fun Header(onToday: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "My Lesxi",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.ExtraBold,
+            color = TextDark,
+            modifier = Modifier.weight(1f)
+        )
+
+        Button(
+            onClick = onToday,
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Purple,
+                contentColor = Color.White
+            )
+        ) {
+            Text(text = "Σήμερα", fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun WeekSelector(
+    title: String,
+    hasPrevious: Boolean,
+    hasNext: Boolean,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = Color.White.copy(alpha = 0.9f)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onPrevious, enabled = hasPrevious) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                    contentDescription = "Προηγούμενη εβδομάδα",
+                    tint = if (hasPrevious) Purple else Color(0xFFCFC8DD)
                 )
-            } else {
-                Text(
-                    text = "Δεν βρέθηκε μενού για αυτή τη μέρα.",
-                    color = Color.Red,
-                    style = MaterialTheme.typography.bodyLarge
+            }
+
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = TextDark,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.weight(1f)
+            )
+
+            IconButton(onClick = onNext, enabled = hasNext) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Επόμενη εβδομάδα",
+                    tint = if (hasNext) Purple else Color(0xFFCFC8DD)
                 )
             }
         }
@@ -442,122 +483,110 @@ fun WeeklyMenuScreen(modifier: Modifier = Modifier) {
 }
 
 @Composable
-fun DayChip(
-    day: String,
+private fun DayCell(
+    name: String,
+    number: Int,
     selected: Boolean,
-    onClick: () -> Unit
+    today: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val bgColor = if (selected) Color(0xFF5E35B1) else Color(0xFFEDE7F6)
-    val textColor = if (selected) Color.White else Color(0xFF5E35B1)
-
-    Button(
+    Surface(
         onClick = onClick,
+        modifier = modifier,
         shape = RoundedCornerShape(14.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = bgColor)
+        color = if (selected) Purple else Color.White.copy(alpha = 0.9f),
+        border = if (today) BorderStroke(2.dp, Purple) else null
+    ) {
+        Column(
+            modifier = Modifier.padding(vertical = 9.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = name,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (selected) Color.White else TextMuted,
+                maxLines = 1
+            )
+            Text(
+                text = "$number",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = if (selected) Color.White else TextDark,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun NoticeBox(text: String) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFFFFF4DC)
     ) {
         Text(
-            text = day,
-            color = textColor,
-            fontWeight = FontWeight.Bold
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color(0xFF6B4A00),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
         )
     }
 }
 
 @Composable
-fun ExpandableMealCard(
-    title: String,
-    dayText: String,
-    meal: MealInfo
-) {
+private fun MealCard(title: String, meal: MealInfo, highlighted: Boolean) {
     var expanded by remember { mutableStateOf(false) }
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { expanded = !expanded },
+        onClick = { expanded = !expanded },
+        modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
-        elevation = CardDefaults.cardElevation(defaultElevation = 8.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f))
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        border = if (highlighted) BorderStroke(2.dp, Purple) else null
     ) {
-        Column(modifier = Modifier.padding(18.dp)) {
-            Box(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = title,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = Color(0xFF222222),
-                    modifier = Modifier.align(Alignment.CenterStart)
-                )
-
-                Text(
-                    text = dayText,
-                    color = Color(0xFF5E35B1),
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.align(Alignment.CenterEnd)
+                    color = Purple,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = if (expanded) {
+                        Icons.Filled.KeyboardArrowUp
+                    } else {
+                        Icons.Filled.KeyboardArrowDown
+                    },
+                    contentDescription = if (expanded) "Λιγότερα" else "Περισσότερα",
+                    tint = Purple,
+                    modifier = Modifier.size(24.dp)
                 )
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
-
-            Text(
-                text = "Κυρίως",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = Color(0xFF5E35B1)
-            )
-
-            Spacer(modifier = Modifier.height(8.dp))
-
-            meal.mainMeals.forEach { mainDish ->
+            // Πάντα ορατά: μόνο τα κυρίως πιάτα, με μεγάλα γράμματα
+            meal.mainMeals.forEach { dish ->
                 Text(
-                    text = mainDish,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFF2B2B2B)
+                    text = dish,
+                    fontSize = 22.sp,
+                    lineHeight = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextDark,
+                    modifier = Modifier.padding(top = 12.dp)
                 )
-                Spacer(modifier = Modifier.height(6.dp))
             }
 
-            Spacer(modifier = Modifier.height(12.dp))
-
-            RowExpandIndicator(expanded = expanded)
-
+            // Με πάτημα στην κάρτα: όλα τα υπόλοιπα
             AnimatedVisibility(visible = expanded) {
-                Column {
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    MenuSection(
-                        label = "Πρώτο πιάτο",
-                        content = meal.firstMeal
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    MenuListSection(
-                        label = "Κυρίως",
-                        items = meal.mainMeals
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    MenuListSection(
-                        label = "Συνοδευτικά",
-                        items = meal.sideDishes
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    MenuListSection(
-                        label = "Σαλάτες",
-                        items = meal.salads
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    MenuSection(
-                        label = "Επιδόρπιο",
-                        content = meal.dessert
-                    )
+                Column(modifier = Modifier.padding(top = 8.dp)) {
+                    DishSection(label = "Πρώτο πιάτο", dishes = listOf(meal.firstMeal))
+                    DishSection(label = "Συνοδευτικά", dishes = meal.sideDishes)
+                    DishSection(label = "Σαλάτα", dishes = meal.salads)
+                    DishSection(label = "Επιδόρπιο", dishes = listOf(meal.dessert))
                 }
             }
         }
@@ -565,74 +594,31 @@ fun ExpandableMealCard(
 }
 
 @Composable
-fun RowExpandIndicator(expanded: Boolean) {
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-            contentDescription = "Expand or collapse",
-            tint = Color(0xFF5E35B1),
-            modifier = Modifier.size(28.dp)
-        )
-    }
-}
+private fun DishSection(label: String, dishes: List<String>) {
+    val shown = dishes.filter { it.isNotBlank() }
+    if (shown.isEmpty()) return
 
-@Composable
-fun MenuSection(label: String, content: String) {
-    Column {
-        SectionLabel(label = label)
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = content,
-            style = MaterialTheme.typography.bodyLarge,
-            color = Color(0xFF2B2B2B)
-        )
-    }
-}
-
-@Composable
-fun MenuListSection(label: String, items: List<String>) {
-    Column {
-        SectionLabel(label = label)
-        Spacer(modifier = Modifier.height(6.dp))
-        items.forEach { item ->
-            Text(
-                text = "• $item",
-                style = MaterialTheme.typography.bodyLarge,
-                color = Color(0xFF2B2B2B)
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-        }
-    }
-}
-
-@Composable
-fun SectionLabel(label: String) {
-    Box(
-        modifier = Modifier
-            .background(
-                color = Color(0xFFEDE7F6),
-                shape = RoundedCornerShape(10.dp)
-            )
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-    ) {
+    Column(modifier = Modifier.padding(top = 14.dp)) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelLarge,
-            fontWeight = FontWeight.Bold,
-            color = Color(0xFF5E35B1)
+            style = MaterialTheme.typography.labelMedium,
+            color = TextMuted
         )
+        shown.forEach { dish ->
+            Text(
+                text = dish,
+                style = MaterialTheme.typography.bodyLarge,
+                color = TextDark,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
     }
 }
 
 @Preview(showBackground = true)
 @Composable
 fun WeeklyMenuScreenPreview() {
-    KatipsinetaiTheme {
-        Surface {
-            WeeklyMenuScreen()
-        }
+    KatipsinetaiTheme(darkTheme = false) {
+        WeeklyMenuScreen()
     }
 }
